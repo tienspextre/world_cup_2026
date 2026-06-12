@@ -235,6 +235,7 @@
   .lv-badge.squad{background:linear-gradient(180deg,var(--grn),var(--grn2));color:#04211a}
   .lv-badge.proj{background:rgba(142,162,196,.16);color:var(--mut);border:1px solid var(--line)}
   .lv-badge.xi{background:linear-gradient(180deg,var(--gold),#e0a416);color:#241a04;box-shadow:0 0 10px -2px rgba(255,203,61,.6)}
+  .lv-badge.prev{background:linear-gradient(180deg,var(--acc),#2563eb);color:#fff}
   .afp{display:flex;align-items:center;gap:6px;font-size:11px;font-weight:700;padding:7px 11px;border-radius:11px;cursor:pointer;border:1px solid var(--line);background:var(--card);transition:.15s}
   .afp:hover{border-color:var(--grn)}
   .afp .led{width:7px;height:7px;border-radius:50%;flex:0 0 auto}
@@ -733,7 +734,8 @@ function renderStandings(){
       khi hover cờ, cache TTL 3' (đang đá) / localStorage vĩnh viễn (đã FT).
 ============================================================ */
 const ESPN_SB_URL="https://site.api.espn.com/apis/site/v2/sports/soccer/fifa.world/scoreboard";
-const ESPN_SUM_URL=id=>"https://site.api.espn.com/apis/site/v2/sports/soccer/fifa.world/summary?event="+id;
+const ESPN_SUM_URL=(id,lg)=>"https://site.api.espn.com/apis/site/v2/sports/soccer/"+(lg||'fifa.world')+"/summary?event="+id;
+const PREV_FM={};    // normName → sơ đồ dùng gần nhất TRONG WC 2026 (nhãn ⊕ cho trận chưa đá, đổ khi hover)
 let ESPN_EV={};          // pairKey(espnHome,espnAway) → {hs,as,st,id}
 const EL_CACHE={};       // espnId → {v,exp}  (exp=0: vĩnh viễn)
 const EL_PENDING={};     // espnId → promise đang tải (dedup hover + prefetch)
@@ -776,23 +778,41 @@ function espnGoalsCards(c,H){
   });
   return {gh,ga,ch,ca};
 }
+function ingestSb(d){
+  (d.events||[]).forEach(e=>{
+    const c=(e.competitions||[])[0]; if(!c) return;
+    const H=(c.competitors||[]).find(x=>x.homeAway==='home');
+    const A=(c.competitors||[]).find(x=>x.homeAway==='away');
+    if(!H||!A||!H.team||!A.team) return;
+    ESPN_EV[pairKey(H.team.displayName,A.team.displayName)]={
+      hs:(H.score!=null&&H.score!=='')?+H.score:null,
+      as:(A.score!=null&&A.score!=='')?+A.score:null,
+      st:espnStatus(e), id:e.id, ...espnGoalsCards(c,H)};
+  });
+  Object.keys(ESPN_EV).forEach(k=>{ESPN_IDS[k]=ESPN_EV[k].id;});   // id trận lưu vĩnh viễn
+  try{localStorage.setItem('espn_ids',JSON.stringify(ESPN_IDS));}catch(e){}
+}
 async function loadEspnLive(){
   try{
     const r=await fetch(ESPN_SB_URL,{cache:'no-store'});
     if(!r.ok) return false;
-    const d=await r.json();
-    (d.events||[]).forEach(e=>{
-      const c=(e.competitions||[])[0]; if(!c) return;
-      const H=(c.competitors||[]).find(x=>x.homeAway==='home');
-      const A=(c.competitors||[]).find(x=>x.homeAway==='away');
-      if(!H||!A||!H.team||!A.team) return;
-      ESPN_EV[pairKey(H.team.displayName,A.team.displayName)]={
-        hs:(H.score!=null&&H.score!=='')?+H.score:null,
-        as:(A.score!=null&&A.score!=='')?+A.score:null,
-        st:espnStatus(e), id:e.id, ...espnGoalsCards(c,H)};
-    });
-    Object.keys(ESPN_EV).forEach(k=>{ESPN_IDS[k]=ESPN_EV[k].id;});   // id trận lưu vĩnh viễn
-    try{localStorage.setItem('espn_ids',JSON.stringify(ESPN_IDS));}catch(e){}
+    ingestSb(await r.json());
+    return true;
+  }catch(e){return false;}
+}
+// Scoreboard CẢ GIẢI (11/6 → mai, GMT): scoreboard mặc định LẬT NGÀY theo giờ Mỹ nên trận đã đá
+// rơi khỏi nó rất nhanh → mất id/tỉ số/scorers. Fetch range 1 lần/ngày/phiên (~65KB ngày 2,
+// lớn dần theo giải) giữ ESPN_EV đầy đủ MỌI trận đã đá → standings + popup + scorers luôn đúng.
+const WC_GMT_START='20260611';
+let ESPN_RANGE_DAY=null;
+function gmtDay(offDays){return new Date(Date.now()+(offDays||0)*864e5).toISOString().slice(0,10).replace(/-/g,'');}
+async function loadEspnRange(){
+  if(ESPN_RANGE_DAY===todayVN()) return false;   // 1 lần/ngày mỗi phiên
+  try{
+    const r=await fetch(ESPN_SB_URL+'?limit=400&dates='+WC_GMT_START+'-'+gmtDay(1),{cache:'no-store'});
+    if(!r.ok) return false;
+    ingestSb(await r.json());
+    ESPN_RANGE_DAY=todayVN();
     return true;
   }catch(e){return false;}
 }
@@ -850,16 +870,14 @@ function extractLineup(d){
   });
   return out;
 }
-async function loadLineup(ev){
-  const id=ev&&ev._espnId; if(!id) return null;
-  const ko=parseKO(ev);                                    // lineup công bố ~75' trước giờ đấu
-  if(ko && Date.now()<ko.getTime()-80*60000) return null;
+async function fetchLineupById(id,lg){
+  if(!id) return null;
   const c=EL_CACHE[id]||hydrateLn(id);
   if(c && (c.exp===0 || Date.now()<c.exp)) return c.v;     // còn tươi (FT = mãi mãi)
   if(EL_PENDING[id]) return EL_PENDING[id];                // đang tải rồi (hover + prefetch trùng)
   const p=(async()=>{
     try{
-      const r=await fetch(ESPN_SUM_URL(id));
+      const r=await fetch(ESPN_SUM_URL(id,lg));
       if(!r.ok) throw new Error('http '+r.status);
       const v=extractLineup(await r.json());
       v.ts=Date.now();
@@ -873,6 +891,28 @@ async function loadLineup(ev){
   })();
   EL_PENDING[id]=p;
   return p;
+}
+async function loadLineup(ev){
+  const id=ev&&ev._espnId; if(!id) return null;
+  const ko=parseKO(ev);                                    // lineup công bố ~75' trước giờ đấu
+  if(ko && Date.now()<ko.getTime()-80*60000) return null;
+  return fetchLineupById(id,'fifa.world');
+}
+// XI + sơ đồ trận đã đá GẦN NHẤT của 1 đội — CHỈ trong WC 2026 (yêu cầu: không lấy giải khác;
+// nhánh giao hữu fifa.friendly từng chạy được nhưng đã gỡ — xem lịch sử nếu cần khôi phục).
+// Đội chưa đá trận WC nào → null → popup rơi về squad danh sách chính thức.
+async function prevLineup(team){
+  const k=normName(team);
+  const pick=lu=>{ if(!lu) return null;
+    return (lu.h&&normName(lu.h.team)===k)?lu.h:((lu.a&&normName(lu.a.team)===k)?lu.a:null); };
+  const past=ALL.filter(e=>e._espnId && statusOf(e).k==='finished'
+      && (normName(e.strHomeTeam)===k || normName(e.strAwayTeam)===k))
+    .sort((a,b)=>{const x=parseKO(a),y=parseKO(b);return (y?y.getTime():0)-(x?x.getTime():0);})[0];
+  if(!past) return null;
+  const side=pick(await fetchLineupById(past._espnId,'fifa.world'));
+  if(side && side.xi.length>=11)
+    return {side, opp:(normName(past.strHomeTeam)===k?past.strAwayTeam:past.strHomeTeam), ko:parseKO(past)};
+  return null;
 }
 // PREFETCH NỀN: tự tải lineup trận sắp/đang đá + trận đã xong chưa lưu → không cần hover
 let PF_BUSY=false;
@@ -936,7 +976,8 @@ function genFM(fm){
   return out;
 }
 // dựng XI RA SÂN: chia cầu thủ vào các hàng của sơ đồ theo độ dâng cao, trong hàng xếp theo cánh
-function buildFromEspnXI(team,side,state){
+// state 'prev' = XI trận gần nhất (badge xanh); noteTxt ghi đè chú thích (vd "gần nhất: vs Ireland · 05/06")
+function buildFromEspnXI(team,side,state,noteTxt){
   const kit=kitOf(team);
   const coords=genFM(side.fm)||FM['4-3-3'];
   // gom slot ngoài GK thành hàng theo y (sai khác ≤8 = cùng hàng)
@@ -969,8 +1010,9 @@ function buildFromEspnXI(team,side,state){
         num:(p.num!=null?p.num:''),...enrich(p)});});
   });
   const subs=side.bench.map(p=>({name:p.name,num:p.num,in:p.in,...enrich(p)}));
-  return pitchHTML({team,fm:side.fm,slots,kit,coach:z&&z.coach,source:'xi',
-    note:state==='in'?'đang đá':'',subs});
+  return pitchHTML({team,fm:side.fm,slots,kit,coach:z&&z.coach,
+    source:state==='prev'?'prev':'xi',
+    note:noteTxt||(state==='in'?'đang đá':''),subs});
 }
 
 /* ============================================================
@@ -1126,6 +1168,8 @@ function pitchHTML({team,fm,slots,kit,coach,source,note,subs}){
       }).join('')+`</div></div>` : '';
   const badge = source==='xi'
     ? `<span class="lv-badge xi">ĐỘI HÌNH RA SÂN</span>`
+    : source==='prev'
+    ? `<span class="lv-badge prev">XI TRẬN GẦN NHẤT</span>`
     : source==='squad'
     ? `<span class="lv-badge squad">DANH SÁCH CHÍNH THỨC</span>`
     : `<span class="lv-badge proj">DỰ KIẾN</span>`;
@@ -1142,7 +1186,7 @@ function pitchHTML({team,fm,slots,kit,coach,source,note,subs}){
     <div class="pitch">${PITCH_LINES}${cells}</div>
     ${subsBar}
     <div class="pop-foot">
-      <span>${source==='xi'?'XI ra sân chính thức · ESPN (↗ = đã vào sân)':source==='squad'?'XI từ danh sách đăng ký chính thức':'Đội hình dự kiến (XI)'}</span>
+      <span>${source==='xi'?'XI ra sân chính thức · ESPN (↗ = đã vào sân)':source==='prev'?'XI xuất phát trận gần nhất tại WC 2026 · ESPN':source==='squad'?'XI từ danh sách đăng ký chính thức':'Đội hình dự kiến (XI)'}</span>
       <span class="coach">${coach?('HLV '+coach):'⚽'}</span>
     </div>`;
 }
@@ -1266,21 +1310,42 @@ function updateFmLabels(ev){
   });
 }
 function maybeLineup(team,el,ev){
-  if(!ev || !ev._espnId) return;
+  if(!ev) return;
   const key=pop.dataset.cur;
   const k=normName(team);
-  const renderXI=lu=>{
-    if(!lu) return;
-    const side=(lu.h&&normName(lu.h.team)===k)?lu.h:((lu.a&&normName(lu.a.team)===k)?lu.a:null);
-    if(!side || side.xi.length<11) return;
+  const guard=()=>pop.classList.contains('show') && pop.dataset.cur===key;
+  const showPrev=pl=>{                              // XI trận gần nhất (trận này chưa có lineup)
+    if(!pl) return;
+    if(pl.side.fm) PREV_FM[k]=pl.side.fm;
     updateFmLabels(ev);
-    if(!pop.classList.contains('show') || pop.dataset.cur!==key) return;   // popup đã đổi
-    popInner.innerHTML=buildFromEspnXI(team,side,lu.st);
+    if(!guard()) return;
+    const note='gần nhất: vs '+pl.opp+(pl.ko?(' · '+fmt(pl.ko,TZ_VN,{day:'2-digit',month:'2-digit'})):'');
+    popInner.innerHTML=buildFromEspnXI(team,pl.side,'prev',note);
     positionPop(el);
   };
-  const c=EL_CACHE[ev._espnId]||hydrateLn(ev._espnId);
-  if(c && c.v) renderXI(c.v);                                  // bản đã lưu hiện NGAY (kể cả cũ)
-  if(!c || !(c.exp===0 || Date.now()<c.exp)) loadLineup(ev).then(renderXI);   // làm tươi nền
+  const renderXI=lu=>{                              // XI ra sân của CHÍNH trận này
+    if(!lu) return false;
+    const side=(lu.h&&normName(lu.h.team)===k)?lu.h:((lu.a&&normName(lu.a.team)===k)?lu.a:null);
+    if(!side || side.xi.length<11) return false;
+    updateFmLabels(ev);
+    if(!guard()) return true;
+    popInner.innerHTML=buildFromEspnXI(team,side,lu.st);
+    positionPop(el);
+    return true;
+  };
+  const ko=parseKO(ev);
+  const preWindow=ko && Date.now()<ko.getTime()-80*60000;   // còn xa giờ đấu, chưa thể có lineup
+  if(ev._espnId && !preWindow){
+    const c=EL_CACHE[ev._espnId]||hydrateLn(ev._espnId);
+    const shown=!!(c && c.v && renderXI(c.v));               // bản đã lưu hiện NGAY (kể cả cũ)
+    if(!c || !(c.exp===0 || Date.now()<c.exp)){
+      loadLineup(ev).then(lu=>{ if(!renderXI(lu) && !shown) prevLineup(team).then(showPrev); });
+    }else if(!shown){
+      prevLineup(team).then(showPrev);
+    }
+    return;
+  }
+  prevLineup(team).then(showPrev);                  // trận chưa đá → đội hình + sơ đồ trận gần nhất
 }
 function positionPop(el){
   const r=el.getBoundingClientRect();
@@ -1389,6 +1454,7 @@ function teamFormation(name,ev){
     const side=(v.h&&normName(v.h.team)===k)?v.h:((v.a&&normName(v.a.team)===k)?v.a:null);
     if(side&&side.fm) return side.fm;
   }
+  if(PREV_FM[k]) return PREV_FM[k];   // sơ đồ dùng ở trận gần nhất (đổ khi hover)
   const z=Z_SQUAD[k];
   if(z&&z.players&&z.players.length>=11) return squadFormation(name,z);
   const sq=SQ[name]||SQ[(name||'').trim()];
@@ -1571,7 +1637,7 @@ document.addEventListener('click',e=>{if(!e.target.closest('.flag-wrap')&&!e.tar
 ============================================================ */
 async function load(manual){
   const btn=document.getElementById('rbtn'); btn.classList.add('spin');
-  const esP=loadEspnLive();                   // ESPN scoreboard song song
+  const esP=(async()=>{await loadEspnRange(); return loadEspnLive();})();   // range cả giải trước, live ghi đè
   let live=[];
   try{
     const res=await fetch(API,{cache:"no-store"});
